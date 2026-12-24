@@ -174,6 +174,8 @@ function Enable-Auto {
 }
 $oldLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'MouseBattery.lnk'
 if (Test-Path $oldLink) { Enable-Auto; Remove-Item $oldLink }
+# Если файл переименовали или перенесли, обновляем путь автозапуска
+if (Test-Auto) { Set-ItemProperty $runKey -Name MouseBattery -Value $command }
 
 # Возвращаем обычную панель задач тем, кто включал скругление
 $roundFile = Join-Path $PSScriptRoot 'rounded.txt'
@@ -383,8 +385,14 @@ $update = $menu.Items.Add('Проверить обновления')
 $update.add_Click({
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -TimeoutSec 10 -ErrorAction Stop
-        $latest = [version]($release.tag_name -replace '^[vV]', '')
+        # Страница последнего релиза сама перенаправляет на его тег (без лимита API)
+        $request = [Net.WebRequest]::Create("https://github.com/$repo/releases/latest")
+        $request.Timeout = 10000
+        $response = $request.GetResponse()
+        $address = $response.ResponseUri.AbsoluteUri
+        $response.Close()
+        if ($address -notmatch '/releases/tag/[vV]?([0-9][0-9.]*)$') { throw 'Релиз не найден' }
+        $latest = [version]$Matches[1]
         if ($latest -gt [version]$version) {
             $answer = [System.Windows.Forms.MessageBox]::Show("Есть новая версия $latest. Открыть страницу загрузки?", 'NCK-POWER', 'YesNo', 'Information')
             if ($answer -eq 'Yes') { Start-Process "https://github.com/$repo/releases/latest" }
@@ -398,7 +406,7 @@ $update.add_Click({
 
 $about = $menu.Items.Add('О программе')
 $about.add_Click({
-    $text = "NCK-POWER $version`nЗаряд мыши на панели задач Windows.`nОткрыть страницу на GitHub?"
+    $text = "NCK-POWER $version`nЗаряд мыши на панели задач Windows.`nСделано вместе с Claude.`n`nОткрыть страницу на GitHub?"
     $answer = [System.Windows.Forms.MessageBox]::Show($text, 'О программе', 'YesNo', 'Information')
     if ($answer -eq 'Yes') { Start-Process "https://github.com/$repo" }
 })
