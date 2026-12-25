@@ -96,6 +96,31 @@ using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 public class DarkRenderer : ToolStripRenderer {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct Blend { public byte Op, Flags, Alpha, Format; }
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, IntPtr pos, ref Size size, IntPtr src, ref Point from, int key, ref Blend blend, int flags);
+    // Выводит картинку с попиксельной прозрачностью
+    public static void Layer(IntPtr window, Bitmap image) {
+        IntPtr screen = GetDC(IntPtr.Zero);
+        IntPtr memory = CreateCompatibleDC(screen);
+        IntPtr bitmap = image.GetHbitmap(Color.FromArgb(0));
+        IntPtr old = SelectObject(memory, bitmap);
+        Size size = image.Size;
+        Point from = new Point(0, 0);
+        Blend blend = new Blend();
+        blend.Alpha = 255;
+        blend.Format = 1;
+        UpdateLayeredWindow(window, screen, IntPtr.Zero, ref size, memory, ref from, 0, ref blend, 2);
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(IntPtr.Zero, screen);
+    }
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
@@ -247,13 +272,16 @@ Add-Choice $viewDrop 'Красный при 20% и ниже' 'low' @('Да', 'Н
 
 function Get-Hex($hex) { [System.Drawing.ColorTranslator]::FromHtml($hex) }
 
-$form.add_Paint({
-    param($sender, $e)
-    $g = $e.Graphics
-    $g.TextRenderingHint = 'ClearTypeGridFit'
+function Show-Layer {
+    $bmp = New-Object System.Drawing.Bitmap $script:w, $script:h
+    $bmp.SetResolution((96 * $k), (96 * $k))
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    # почти невидимый фон, чтобы клики попадали в значок
+    $g.Clear([System.Drawing.Color]::FromArgb(1, 128, 128, 128))
+    $g.TextRenderingHint = 'AntiAliasGridFit'
     $g.SmoothingMode = 'AntiAlias'
     $z = [single]($k * $sizes[$cfg.size])
-    $top = [single](($form.Height - 16 * $z) / 2)
+    $top = [single](($script:h - 16 * $z) / 2)
     $level = [Mouse]::Level
     $ink = if ($script:sleep) { [System.Drawing.Color]::Gray }
            elseif ($cfg.low -eq 'Да' -and $level -ge 0 -and $level -le 20) { Get-Hex '#FF5A52' }
@@ -317,16 +345,22 @@ $form.add_Paint({
 
     if ($cfg.show -ne 'Только значок') {
         $f = New-Object System.Drawing.Font('Segoe UI', [single](9 * $sizes[$cfg.size]))
-        $flags = 'VerticalCenter, Left'
-        $area = New-Object System.Drawing.Rectangle ([int]($x * $z)), 0, ($form.Width - [int]($x * $z)), $form.Height
+        $format = New-Object System.Drawing.StringFormat
+        $format.LineAlignment = 'Center'
+        $format.FormatFlags = 'NoWrap'
+        $area = New-Object System.Drawing.RectangleF ([single]($x * $z)), 0, ([single]($script:w - $x * $z)), ([single]$script:h)
         if ($left) {
-            $flags = 'VerticalCenter, Right'
-            $area = New-Object System.Drawing.Rectangle ([int]($textX * $z)), 0, ([int](40 * $z)), $form.Height
+            $format.Alignment = 'Far'
+            $area = New-Object System.Drawing.RectangleF ([single]($textX * $z)), 0, ([single](40 * $z)), ([single]$script:h)
         }
-        [System.Windows.Forms.TextRenderer]::DrawText($g, $script:text, $f, $area, $ink, $form.BackColor, [System.Windows.Forms.TextFormatFlags]$flags)
-        $f.Dispose()
+        $textBrush = New-Object System.Drawing.SolidBrush $ink
+        $g.DrawString($script:text, $f, $textBrush, $area, $format)
+        $textBrush.Dispose(); $format.Dispose(); $f.Dispose()
     }
-})
+    $g.Dispose()
+    [DarkRenderer]::Layer($form.Handle, $bmp)
+    $bmp.Dispose()
+}
 
 Add-Choice $menu 'Уведомления' 'notify' @('Да', 'Нет')
 
@@ -462,13 +496,8 @@ function Update-Look {
     $form.Visible = -not $full
     if ($full) { return }
 
-    # Цвет фона берём с панели рядом с элементом
-    $px = New-Object System.Drawing.Bitmap 1, 1
-    $pg = [System.Drawing.Graphics]::FromImage($px)
-    $pg.CopyFromScreen(($x - 2), ($b[1] + 3), 0, 0, $px.Size)
-    $c = $px.GetPixel(0, 0)
-    $form.BackColor = [System.Drawing.Color]::FromArgb(255, $c.R, $c.G, $c.B)
-    $pg.Dispose(); $px.Dispose()
+    $script:w = $w
+    $script:h = $h
 
     if ($null -eq $script:drag) {
         [void][Mouse]::SetWindowPos($form.Handle, [IntPtr](-1), $x, ($b[1] + 2), $w, $h, 0x10)
@@ -477,14 +506,14 @@ function Update-Look {
     $script:text = if ($level -lt 0) { '?' } else { "$level%" }
     $hint = if (-not $found) { 'Приёмник мыши не найден' } elseif ($level -lt 0) { 'Подвигайте мышью' } elseif ([Mouse]::State -eq 3) { 'Заряжается' } elseif ([Mouse]::State -eq 2) { 'Заряжена' } elseif ($script:sleep) { 'Мышь спит' } else { 'Заряд мыши' }
     if ($tip.GetToolTip($form) -ne $hint) { $tip.SetToolTip($form, $hint) }
-    $form.Invalidate()
+    Show-Layer
 }
 
 # Ошибки пишем в error.log рядом со скриптом
 trap { Add-Content (Join-Path $PSScriptRoot 'error.log') "$(Get-Date) $_"; continue }
 
 # Без захвата фокуса и без значка в Alt+Tab
-[void][Mouse]::SetWindowLong($form.Handle, -20, 0x08000080)
+[void][Mouse]::SetWindowLong($form.Handle, -20, 0x08080080)
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 700
 $timer.add_Tick({ Update-Look })
